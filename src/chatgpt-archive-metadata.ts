@@ -1,5 +1,6 @@
 import joplin from 'api';
 import { ModelType } from 'api/types';
+import type { ChatGptImportLog } from './chatgpt-import-log';
 import type { Notebook } from './chatgpt-notebooks';
 
 const metadataTitle = '_ChatGPT-Import-Metadaten';
@@ -55,7 +56,13 @@ export class ChatGptArchiveMetadata {
 	private noteId = '';
 	private savedBody = '';
 
-	public constructor(private readonly archiveId: string) {}
+	private nextSaveLog = 0;
+
+	public constructor(private readonly archiveId: string, private readonly log: ChatGptImportLog) {}
+
+	public mappingCounts(): string {
+		return `projects=${this.projects.size}; conversations=${this.conversations.size}; libraryFiles=${this.libraryFiles.size}`;
+	}
 
 	public load(note: ArchiveNote): void {
 		try {
@@ -87,46 +94,73 @@ export class ChatGptArchiveMetadata {
 			}
 			for (const id of data.libraryFiles) this.libraryFiles.add(id);
 		} catch (error) {
+			this.log.error('Central metadata parsing or validation failed', error);
 			throw new Error(`Cannot read ChatGPT import metadata: ${error.message}`);
 		}
 		this.noteId = note.id;
 		this.savedBody = note.body;
 	}
 
+	public resetSaveLogInterval(): void {
+		this.nextSaveLog = 0;
+	}
+
 	public async save(): Promise<void> {
-		const json = JSON.stringify({
-			format,
-			version,
-			archiveId: this.archiveId,
-			projects: Object.fromEntries(this.projects),
-			conversations: Object.fromEntries(this.conversations),
-			libraryFiles: Array.from(this.libraryFiles),
-		}, null, 2);
-		const body = [
-			metadataMarker,
-			'This note is managed by AI Chat Import. Please do not edit or delete it.',
-			'',
-			'```json',
-			json,
-			'```',
-			'',
-		].join('\n');
-		if (body === this.savedBody) return;
-		if (this.noteId) {
-			const current = await joplin.data.get(['notes', this.noteId], {
-				fields: ['body', 'parent_id', 'deleted_time'],
-			});
-			if (current.body !== this.savedBody || current.parent_id !== this.archiveId || current.deleted_time) {
-				throw new Error('The ChatGPT import metadata note changed during the import');
-			}
-			await joplin.data.put(['notes', this.noteId], null, { body });
-		} else {
-			const note = await joplin.data.post(['notes'], null, {
-				title: metadataTitle, parent_id: this.archiveId, body,
-			});
-			this.noteId = note.id;
+		const report = this.log.detailed && Date.now() >= this.nextSaveLog;
+		if (report) {
+			this.log.debug(`Central metadata save started: ${this.mappingCounts()}`);
+			this.nextSaveLog = Date.now() + 5000;
 		}
-		this.savedBody = body;
+		let completed = false;
+		try {
+			const json = JSON.stringify({
+				format,
+				version,
+				archiveId: this.archiveId,
+				projects: Object.fromEntries(this.projects),
+				conversations: Object.fromEntries(this.conversations),
+				libraryFiles: Array.from(this.libraryFiles),
+			}, null, 2);
+			const body = [
+				metadataMarker,
+				'This note is managed by AI Chat Import. Please do not edit or delete it.',
+				'',
+				'```json',
+				json,
+				'```',
+				'',
+			].join('\n');
+			if (body === this.savedBody) {
+				completed = true;
+				return;
+			}
+			if (this.noteId) {
+				const current = await joplin.data.get(['notes', this.noteId], {
+					fields: ['body', 'parent_id', 'deleted_time'],
+				});
+				if (current.body !== this.savedBody || current.parent_id !== this.archiveId || current.deleted_time) {
+					throw new Error('The ChatGPT import metadata note changed during the import');
+				}
+				await joplin.data.put(['notes', this.noteId], null, { body });
+			} else {
+				const note = await joplin.data.post(['notes'], null, {
+					title: metadataTitle, parent_id: this.archiveId, body,
+				});
+				this.noteId = note.id;
+			}
+			this.savedBody = body;
+			this.log.metadataWrites++;
+			completed = true;
+		} catch (error) {
+			this.log.saveFailed(this.log.detailed ? `Central metadata save failed: ${this.mappingCounts()}`
+				: 'Central metadata save failed', error);
+			throw error;
+		} finally {
+			if (report) {
+				this.log.debug(`Central metadata save ended: status=${completed ? 'completed' : 'failed'}; ` +
+					`${this.mappingCounts()}; writes=${this.log.metadataWrites}`);
+			}
+		}
 	}
 }
 
@@ -137,15 +171,17 @@ export function markConversation(body: string, owner: OwnedConversation): string
 	return `<!-- ${format}:conversation ${encoded} -->\n\n${body}`;
 }
 
-export function readConversationOwner(body: string): OwnedConversation | null {
+export function readConversationOwner(
+	body: string, log: ChatGptImportLog,
+): OwnedConversation | null {
 	const encoded = conversationMarker.exec(body)?.[1];
 	if (!encoded) return null;
 	try {
 		const owner = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
 		if (isJoplinId(owner?.archiveId) && typeof owner.conversationId === 'string' &&
 			owner.conversationId && isSourceVersion(owner)) return owner;
-	} catch {
-		// Treat an unreadable marker as an unverified note.
+	} catch (error) {
+		log.error('Unreadable conversation marker', error);
 	}
 	return null;
 }
@@ -156,19 +192,24 @@ export interface ConversationNote {
 	owner: OwnedConversation;
 }
 
-export async function loadArchive(target: Notebook): Promise<{
+export async function loadArchive(target: Notebook, log: ChatGptImportLog): Promise<{
 	metadata: ChatGptArchiveMetadata;
 	notes: Map<string, ConversationNote[]>;
 	noteIds: Set<string>;
 }> {
-	const metadata = new ChatGptArchiveMetadata(target.id);
+	const metadata = new ChatGptArchiveMetadata(target.id, log);
 	const notes = new Map<string, ConversationNote[]>();
 	const noteIds = new Set<string>();
 	const legacyNotes: { id: string; folderId: string }[] = [];
 	let metadataFound = false;
+	let nextProgress = log.detailed ? Date.now() + 5000 : 0;
 	for (const folder of [target, ...(target.children ?? [])]) {
 		let page = 1;
 		while (true) {
+			if (log.detailed && Date.now() >= nextProgress) {
+				log.debug(`Central metadata load progress: notesScanned=${noteIds.size}; currentFolderPage=${page}`);
+				nextProgress = Date.now() + 5000;
+			}
 			const result = await joplin.data.get(['folders', folder.id, 'notes'], {
 				fields: ['id', 'parent_id', 'title', 'body'], page,
 			});
@@ -177,10 +218,11 @@ export async function loadArchive(target: Notebook): Promise<{
 				if (folder.id === target.id && (note.body?.startsWith(metadataMarker) || note.title === metadataTitle)) {
 					if (metadataFound) throw new Error('More than one ChatGPT import metadata note was found');
 					metadata.load(note);
+					if (log.detailed) log.debug(`Central metadata note read: ${metadata.mappingCounts()}`);
 					metadataFound = true;
 					continue;
 				}
-				const owner = readConversationOwner(note.body);
+				const owner = readConversationOwner(note.body, log);
 				if (owner?.archiveId === target.id) {
 					const matches = notes.get(owner.conversationId) ?? [];
 					matches.push({ id: note.id, folderId: note.parent_id, owner });
@@ -193,7 +235,10 @@ export async function loadArchive(target: Notebook): Promise<{
 			page++;
 		}
 	}
-	if (!metadataFound) await adoptLegacyNotes(metadata, target.id, legacyNotes);
+	if (!metadataFound) {
+		if (log.detailed) log.debug(`Central metadata note absent; checking legacy notes: candidates=${legacyNotes.length}`);
+		await adoptLegacyNotes(metadata, target.id, legacyNotes);
+	}
 	for (const [conversationId, matches] of notes) {
 		if (matches.length !== 1) continue;
 		const [{ id, owner }] = matches;

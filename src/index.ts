@@ -92,6 +92,27 @@ joplin.plugins.register({
 				label: 'Quote user messages',
 				description: 'Display user messages in blockquotes to distinguish them from assistant messages',
 			},
+			'chatGptImportDiagnostics': {
+				value: false,
+				type: SettingItemType.Bool,
+				section: 'chatgptImport',
+				public: true,
+				label: 'Detailed ChatGPT import logging',
+				description: 'Log import phases and progress to chatgpt-import.log in the plugin data directory.',
+			},
+		});
+
+		let detailedChatGptLogging = false;
+		const updateChatGptLogging = async () => {
+			try {
+				detailedChatGptLogging = await joplin.settings.value('chatGptImportDiagnostics') === true;
+			} catch {
+				console.warn('ChatGPT import: could not read the diagnostics setting.');
+			}
+		};
+		await updateChatGptLogging();
+		await joplin.settings.onChange(async event => {
+			if (event.keys.includes('chatGptImportDiagnostics')) await updateChatGptLogging();
 		});
 
 		const chatGptNotebookDialog = await joplin.views.dialogs.create('chatGptNotebook');
@@ -106,7 +127,7 @@ joplin.plugins.register({
 			isNoteArchive: true,
 			sources: [FileSystemItem.File],
 			fileExtensions: ['zip'],
-			onExec: async (context: ImportContext) => importChatGptArchive(context, chatGptNotebookDialog),
+			onExec: async (context: ImportContext) => importChatGptArchive(context, chatGptNotebookDialog, detailedChatGptLogging),
 		});
 
 		// Claude exports come as several zips, which the user downloads into

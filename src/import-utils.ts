@@ -2,6 +2,7 @@
 
 import joplin from 'api';
 import { ModelType } from 'api/types';
+import type { ChatGptImportLog } from './chatgpt-import-log';
 import { ConversionOptions } from './markdown-utils';
 
 export const fs = joplin.require('fs-extra');
@@ -38,12 +39,28 @@ export async function getAllFiles(dir: string): Promise<string[]> {
 }
 
 // Read a JSON file, returning a fallback when it is absent or invalid
-export async function readOptionalJson<T>(filePath: string, fallback: T): Promise<T> {
+export async function readOptionalJson<T>(filePath: string, fallback: T, log?: ChatGptImportLog): Promise<T> {
+	const filename = log?.detailed ? basename(filePath) : '';
+	let found = false;
 	try {
 		if (!await fs.pathExists(filePath)) return fallback;
-		return JSON.parse(await fs.readFile(filePath, 'utf8')) as T;
+		found = true;
+		if (log) {
+			log.auxiliaryJsonFound++;
+			if (log.detailed) log.debug(`Auxiliary JSON started: ${filename}`);
+		}
+		const parsed = JSON.parse(await fs.readFile(filePath, 'utf8')) as T;
+		if (log) {
+			log.auxiliaryJsonProcessed++;
+			if (log.detailed) log.debug(`Auxiliary JSON ended: ${filename}; status=completed`);
+		}
+		return parsed;
 	} catch (error) {
-		console.warn(`Import: could not read ${basename(filePath)}:`, error);
+		if (log) {
+			const operation = found ? 'Auxiliary JSON read failed' : 'Auxiliary JSON discovery failed';
+			log.error(`${operation}: ${filename || basename(filePath)}`, error);
+			if (found && log.detailed) log.debug(`Auxiliary JSON ended: ${filename}; status=failed`);
+		} else console.warn(`Import: could not read ${basename(filePath)}:`, error);
 		return fallback;
 	}
 }
@@ -104,13 +121,16 @@ export async function readConversionOptions(assistantNameSetting: string): Promi
 
 // Store ids on a note as user data, which is synced but not shown. The export
 // is usually deleted after importing, so this is the only place they survive.
-export async function setNoteUserData(noteId: string, values: Record<string, string>): Promise<void> {
+export async function setNoteUserData(
+	noteId: string, values: Record<string, string>, log?: ChatGptImportLog,
+): Promise<void> {
 	for (const key in values) {
 		if (!values[key]) continue;
 		try {
 			await joplin.data.userDataSet(ModelType.Note, noteId, key, values[key]);
 		} catch (error) {
-			console.error(`Failed to store note user data ${key}:`, error);
+			if (log) log.saveFailed(`Note user data write failed: ${key}`, error);
+			else console.error(`Failed to store note user data ${key}:`, error);
 		}
 	}
 }

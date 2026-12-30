@@ -1,5 +1,6 @@
 import joplin from 'api';
 import { ViewHandle } from 'api/types';
+import type { ChatGptImportLog } from './chatgpt-import-log';
 import type { Conversation } from './chatgpt-converter';
 import { joinPath, readOptionalJson } from './import-utils';
 import { escapeHtml } from './markdown-utils';
@@ -19,7 +20,7 @@ interface ExportProject {
 
 const defaultTitle = 'ChatGPT Import';
 
-export async function selectImportNotebook(dialog: ViewHandle): Promise<Notebook | null> {
+export async function selectImportNotebook(dialog: ViewHandle, log: ChatGptImportLog): Promise<Notebook | null> {
 	const folders: Notebook[] = await joplin.data.get(['folders'], {
 		as_tree: 1,
 		fields: ['id', 'title', 'parent_id'],
@@ -59,7 +60,12 @@ export async function selectImportNotebook(dialog: ViewHandle): Promise<Notebook
 		return folder;
 	}
 	const title = destination.title?.trim() || defaultTitle;
-	return joplin.data.post(['folders'], null, { title });
+	try {
+		return await joplin.data.post(['folders'], null, { title });
+	} catch (error) {
+		log.saveFailed('Main notebook creation failed', error);
+		throw error;
+	}
 }
 
 function firstNonBlankString(...values: unknown[]): string {
@@ -73,12 +79,12 @@ export function chatGptProjectId(conversation: Conversation): string {
 }
 
 export async function readProjectNames(
-	sourceDir: string, conversations: Conversation[],
+	sourceDir: string, conversations: Conversation[], log: ChatGptImportLog,
 ): Promise<Map<string, string>> {
 	const names = new Map<string, string>();
 	for (const filename of ['projects.json', 'chatgpt_projects.json']) {
 		const catalog = await readOptionalJson<ExportProject[] | Record<string, ExportProject> | null>(
-			joinPath(sourceDir, filename), null);
+			joinPath(sourceDir, filename), null, log);
 		if (!catalog || typeof catalog !== 'object') continue;
 		for (const project of Object.values(catalog)) {
 			const id = firstNonBlankString(project?.id, project?.project_id);

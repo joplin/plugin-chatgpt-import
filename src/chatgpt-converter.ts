@@ -71,12 +71,16 @@ interface MappingItem {
 	message?: Message;
 }
 
-interface Conversation {
+export interface Conversation {
 	id?: string;
 	conversation_id?: string;
 	// Despite its name this is the project ("gizmo") the conversation belongs
 	// to, when it was created inside a ChatGPT project.
 	conversation_template_id?: string;
+	gizmo_id?: string;
+	project_id?: string;
+	project_uuid?: string;
+	project?: { id?: string; name?: string; title?: string };
 	title?: string;
 	create_time?: number;
 	update_time?: number;
@@ -140,7 +144,8 @@ export function convertConversation(
 
 // Parse conversations.json content
 export function parseConversationsJson(jsonContent: string): Conversation[] {
-	return JSON.parse(jsonContent);
+	const parsed = JSON.parse(jsonContent);
+	return Array.isArray(parsed) ? parsed : parsed.conversations;
 }
 
 function generateMarkdown(conv: Conversation, context: ProcessingContext): string {

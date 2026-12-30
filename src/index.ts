@@ -94,13 +94,19 @@ joplin.plugins.register({
 			},
 		});
 
+		const chatGptNotebookDialog = await joplin.views.dialogs.create('chatGptNotebook');
+		await joplin.views.dialogs.setButtons(chatGptNotebookDialog, [
+			{ id: 'ok', title: 'Import' },
+			{ id: 'cancel' },
+		]);
+
 		await joplin.interop.registerImportModule({
 			format: 'chatgpt',
 			description: 'ChatGPT Export (ZIP)',
 			isNoteArchive: true,
 			sources: [FileSystemItem.File],
 			fileExtensions: ['zip'],
-			onExec: async (context: ImportContext) => importChatGptArchive(context),
+			onExec: async (context: ImportContext) => importChatGptArchive(context, chatGptNotebookDialog),
 		});
 
 		// Claude exports come as several zips, which the user downloads into

@@ -1,10 +1,12 @@
 import joplin from 'api';
-import { ImportContext } from 'api/types';
-import { convertConversation, parseConversationsJson, escapeLinkText } from './chatgpt-converter';
+import { ImportContext, ViewHandle } from 'api/types';
+import { Conversation, convertConversation, parseConversationsJson, escapeLinkText } from './chatgpt-converter';
 import { AssetIndex, LibraryFile, collectAttachments } from './asset-index';
+import { selectImportNotebook, readProjectNames, chatGptProjectId } from './chatgpt-notebooks';
+import { loadArchive, markConversation, readConversationOwner } from './chatgpt-archive-metadata';
 import {
 	fs, joinPath, basename, dirname, getAllFiles, readOptionalJson, createTempDir, extractZip,
-	createUniqueNotebook, readConversionOptions, setNoteUserData,
+	readConversionOptions, setNoteUserData,
 } from './import-utils';
 
 // Replace every occurrence of a literal string. The same file can be
@@ -60,10 +62,27 @@ async function extractZipToTemp(zipPath: string, tempDir: string): Promise<strin
 	return tempDir;
 }
 
-export async function importChatGptArchive(context: ImportContext): Promise<void> {
-	const tempDir = await createTempDir('chatgpt-import');
+let importInProgress = false;
 
+export async function importChatGptArchive(context: ImportContext, dialog: ViewHandle): Promise<void> {
+	if (importInProgress) throw new Error('A ChatGPT import is already running');
+	importInProgress = true;
+	let tempDir = '';
+	let importedCount = 0;
+	let updatedCount = 0;
+	let skippedCount = 0;
+	let projectCount = 0;
+	let errorCount = 0;
+	const summary = () => [
+		'ChatGPT import',
+		`New conversations: ${importedCount}`,
+		`Updated conversations: ${updatedCount}`,
+		`Skipped conversations: ${skippedCount}`,
+		`New project notebooks: ${projectCount}`,
+		`Errors: ${errorCount}`,
+	].join('\n');
 	try {
+		tempDir = await createTempDir('chatgpt-import');
 		const sourceDir = await extractZipToTemp(context.sourcePath, tempDir);
 
 		// Read conversations JSON file(s)
@@ -78,7 +97,7 @@ export async function importChatGptArchive(context: ImportContext): Promise<void
 			throw new Error('No conversations JSON files found in archive');
 		}
 
-		let conversations: any[] = [];
+		let conversations: Conversation[] = [];
 		for (const file of conversationFiles) {
 			const filePath = joinPath(sourceDir, file);
 			const jsonContent = await fs.readFile(filePath, 'utf8');
@@ -86,11 +105,32 @@ export async function importChatGptArchive(context: ImportContext): Promise<void
 			conversations = conversations.concat(parsed);
 		}
 
-		const notebook = await createUniqueNotebook('ChatGPT Import');
+		const notebook = await selectImportNotebook(dialog);
+		if (!notebook) return;
+		const { metadata, notes, noteIds } = await loadArchive(notebook);
+		const projectNames = await readProjectNames(sourceDir, conversations);
+		const childIds = new Set((notebook.children ?? []).map(folder => folder.id));
+		const projectNotebooks = new Map<string, string>();
+		for (const [projectId, folderId] of metadata.projects) {
+			if (childIds.has(folderId)) projectNotebooks.set(projectId, folderId);
+		}
+		for (const conv of conversations) {
+			const projectId = chatGptProjectId(conv);
+			if (metadata.projects.has(projectId) && !projectNames.has(projectId)) {
+				projectNames.set(projectId, projectId);
+			}
+		}
+		await metadata.save();
+		for (const [projectId, title] of projectNames) {
+			if (projectNotebooks.has(projectId)) continue;
+			const folder = await joplin.data.post(['folders'], null, { title, parent_id: notebook.id });
+			projectNotebooks.set(projectId, folder.id);
+			metadata.projects.set(projectId, folder.id);
+			projectCount++;
+			await metadata.save();
+		}
 		const options = await readConversionOptions('assistantName');
 
-		let importedCount = 0;
-		let errorCount = 0;
 		const totalCount = conversations.length;
 
 		console.info(`ChatGPT import: Starting import of ${totalCount} conversations...`);
@@ -164,104 +204,162 @@ export async function importChatGptArchive(context: ImportContext): Promise<void
 		for (const conv of conversations) {
 			try {
 				const converted = convertConversation(conv, options);
+				// Skipped conversations still own their attachments.
+				for (const asset of converted.assets) referencedFiles[asset.fileId] = true;
+				const conversationId = converted.conversationId;
+				if (typeof conversationId !== 'string' || !conversationId) throw new Error('Missing conversation ID');
 
-				// Create the note
-				const note = await joplin.data.post(['notes'], null, {
-					title: converted.title,
-					body: converted.body,
-					parent_id: notebook.id,
-					user_created_time: converted.createdTime,
-					user_updated_time: converted.updatedTime,
-				});
-
-				// Process and attach assets
-				let updatedBody = converted.body;
-				const usedInConversation: Record<string, boolean> = {};
-
-				for (const assetRef of converted.assets) {
-					referencedFiles[assetRef.fileId] = true;
-					usedInConversation[assetRef.fileId] = true;
-					const placeholder = `asset://${assetRef.fileId}`;
-
-					try {
-						const resourceId = await attachAsset(assetRef.fileId);
-						if (resourceId) {
-							// Images referenced by an asset pointer are
-							// emitted with an empty label, as the real
-							// file name is only known here. Fill it in
-							// so the note shows the original name.
-							const asset = assetIndex.resolve(assetRef.fileId);
-							if (asset) {
-								updatedBody = replaceAll(updatedBody, `![](${placeholder})`,
-									`![${escapeLinkText(asset.fileName)}](${placeholder})`);
-							}
-							updatedBody = replaceAll(updatedBody, placeholder, `:/${resourceId}`);
-						} else {
-							// The export references a file whose bytes
-							// are missing. Leave something readable
-							// rather than a broken link.
-							updatedBody = replaceAll(updatedBody, `](${placeholder})`,
-								`] (missing from export: ${assetRef.name || assetRef.fileId})`);
-						}
-					} catch (resourceError) {
-						console.error(`Failed to attach resource ${assetRef.fileId}:`, resourceError);
-					}
+				const candidates = notes.get(conversationId) ?? [];
+				const [existing] = candidates;
+				const entry = metadata.conversations.get(conversationId);
+				if (candidates.length > 1 || (existing && entry?.noteId !== existing.id)) {
+					throw new Error('Conflicting ChatGPT conversation assignments');
+				}
+				if (!existing && entry && noteIds.has(entry.noteId)) {
+					if (!entry.legacy) throw new Error('The mapped note does not have a matching ChatGPT import marker');
+					skippedCount++;
+					continue;
 				}
 
-				// Images generated in this conversation but stored
-				// in the ChatGPT library are not referenced by any
-				// message, so append them at the end of the note.
-				const libraryAssets = converted.conversationId
-					? assetIndex.libraryFilesForThread(
-						converted.conversationId, (id) => !!usedInConversation[id])
-					: [];
+				const sourceTime = typeof conv.update_time === 'number' ? conv.update_time * 1000 : NaN;
+				const updatedTime = Number.isFinite(sourceTime) && sourceTime > 0 ? sourceTime : null;
+				const previousTime = entry?.updatedTime;
+				const projectId = chatGptProjectId(conv);
+				const folderId = projectNotebooks.get(projectId);
+				const owner = { archiveId: notebook.id, conversationId, projectId: folderId ? projectId : '', updatedTime };
+				const destinationId = folderId ?? notebook.id;
+				const newer = updatedTime !== null && previousTime != null && updatedTime > previousTime;
+				const sameVersion = updatedTime !== null && updatedTime === previousTime;
+				const move = sameVersion && owner.projectId !== entry?.projectId;
+				const older = previousTime != null && (updatedTime === null || updatedTime < previousTime);
+				if (older || (existing && (!newer && !move))) {
+					skippedCount++;
+					continue;
+				}
 
-				if (libraryAssets.length) {
-					const links: string[] = [];
-					for (const asset of libraryAssets) {
-						const fileId = fileIdOf(asset.path);
-						if (!fileId) continue;
-						referencedFiles[fileId] = true;
+				let currentBody = '';
+				if (existing) {
+					const current = await joplin.data.get(['notes', existing.id], {
+						fields: ['body', 'parent_id', 'deleted_time'],
+					});
+					const currentOwner = readConversationOwner(current.body);
+					if (!currentOwner || currentOwner.archiveId !== notebook.id ||
+						currentOwner.conversationId !== conversationId || currentOwner.updatedTime !== previousTime ||
+						currentOwner.projectId !== entry?.projectId ||
+						current.parent_id !== existing.folderId || current.deleted_time) {
+						throw new Error('The mapped ChatGPT conversation changed during import');
+					}
+					currentBody = current.body;
+				}
+
+				let noteId = existing?.id;
+				if (existing && !newer) {
+					const body = currentBody.replace(/^.*\r?\n(?:\r?\n)?/, '');
+					await joplin.data.put(['notes', existing.id], null, {
+						parent_id: destinationId,
+						body: markConversation(body, owner),
+						user_updated_time: updatedTime,
+					});
+				} else {
+					// Process and attach assets
+					let updatedBody = converted.body;
+					const usedInConversation: Record<string, boolean> = {};
+
+					for (const assetRef of converted.assets) {
+						usedInConversation[assetRef.fileId] = true;
+						const placeholder = `asset://${assetRef.fileId}`;
+
 						try {
-							const resourceId = await attachAsset(fileId);
+							const resourceId = await attachAsset(assetRef.fileId);
 							if (resourceId) {
-								const prefix = asset.isImage ? '!' : '';
-								links.push(`${prefix}[${asset.fileName}](:/${resourceId})`);
+								// Images referenced by an asset pointer are
+								// emitted with an empty label, as the real
+								// file name is only known here. Fill it in
+								// so the note shows the original name.
+								const asset = assetIndex.resolve(assetRef.fileId);
+								if (asset) {
+									updatedBody = replaceAll(updatedBody, `![](${placeholder})`,
+										`![${escapeLinkText(asset.fileName)}](${placeholder})`);
+								}
+								updatedBody = replaceAll(updatedBody, placeholder, `:/${resourceId}`);
+							} else {
+								// The export references a file whose bytes
+								// are missing. Leave something readable
+								// rather than a broken link.
+								updatedBody = replaceAll(updatedBody, `](${placeholder})`,
+									`] (missing from export: ${assetRef.name || assetRef.fileId})`);
 							}
 						} catch (resourceError) {
-							console.error(`Failed to attach library file ${fileId}:`, resourceError);
+							console.error(`Failed to attach resource ${assetRef.fileId}:`, resourceError);
+							throw resourceError;
 						}
 					}
-					if (links.length) {
-						updatedBody += `\n\n# Files from the ChatGPT library\n\n${links.join('\n\n')}\n`;
+
+					// Images generated in this conversation but stored
+					// in the ChatGPT library are not referenced by any
+					// message, so append them at the end of the note.
+					const libraryAssets = converted.conversationId
+						? assetIndex.libraryFilesForThread(
+							converted.conversationId, (id) => !!usedInConversation[id])
+						: [];
+
+					if (libraryAssets.length) {
+						const links: string[] = [];
+						for (const asset of libraryAssets) {
+							const fileId = fileIdOf(asset.path);
+							if (!fileId) continue;
+							referencedFiles[fileId] = true;
+							try {
+								const resourceId = await attachAsset(fileId);
+								if (resourceId) {
+									const prefix = asset.isImage ? '!' : '';
+									links.push(`${prefix}[${asset.fileName}](:/${resourceId})`);
+								}
+							} catch (resourceError) {
+								console.error(`Failed to attach library file ${fileId}:`, resourceError);
+								throw resourceError;
+							}
+						}
+						if (links.length) {
+							updatedBody += `\n\n# Files from the ChatGPT library\n\n${links.join('\n\n')}\n`;
+						}
 					}
-				}
 
-				// Update note body with resolved asset links
-				if (updatedBody !== converted.body) {
-					await joplin.data.put(['notes', note.id], null, {
-						body: updatedBody,
+					const content = {
+						body: markConversation(updatedBody, owner),
+						parent_id: destinationId,
+						user_updated_time: converted.updatedTime,
+					};
+					const note = existing
+						? await joplin.data.put(['notes', existing.id], null, content)
+						: await joplin.data.post(['notes'], null, {
+							...content, title: converted.title, user_created_time: converted.createdTime,
+						});
+
+					// The archive is deleted after import, so record the
+					// ids that would otherwise be lost. The project id in
+					// particular cannot be recovered from anywhere else.
+					noteId = existing?.id ?? note.id;
+					await setNoteUserData(noteId, {
+						'chatgpt.conversationId': converted.conversationId,
+						'chatgpt.projectId': converted.projectId,
 					});
+
 				}
-
-				// The archive is deleted after import, so record the
-				// ids that would otherwise be lost. The project id in
-				// particular cannot be recovered from anywhere else.
-				await setNoteUserData(note.id, {
-					'chatgpt.conversationId': converted.conversationId,
-					'chatgpt.projectId': converted.projectId,
-				});
-
-				importedCount++;
-				// Log every 10 conversations for visibility
-				if (importedCount % 10 === 0) {
-					const percent = Math.round((importedCount / totalCount) * 100);
-					console.info(`ChatGPT import: ${percent}% (${importedCount}/${totalCount})`);
+				metadata.conversations.set(conversationId, { noteId, projectId: owner.projectId, updatedTime });
+				notes.set(conversationId, [{ id: noteId, folderId: destinationId, owner }]);
+				noteIds.add(noteId);
+				if (existing) {
+					updatedCount++;
+				} else {
+					importedCount++;
 				}
 			} catch (convError) {
 				console.error(`Error converting conversation "${conv.title}":`, convError);
 				errorCount++;
+				continue;
 			}
+			await metadata.save();
 		}
 
 		// Anything left over belongs to the ChatGPT library or to a
@@ -274,17 +372,20 @@ export async function importChatGptArchive(context: ImportContext): Promise<void
 
 		if (leftovers.length) {
 			const links: string[] = [];
+			const fileIds: string[] = [];
 			for (const asset of leftovers) {
 				const fileId = fileIdOf(asset.path);
-				if (!fileId) continue;
+				if (!fileId || metadata.libraryFiles.has(fileId)) continue;
 				try {
 					const resourceId = await attachAsset(fileId);
 					if (resourceId) {
 						const prefix = asset.isImage ? '!' : '';
 						links.push(`${prefix}[${asset.fileName}](:/${resourceId})`);
+						fileIds.push(fileId);
 					}
 				} catch (resourceError) {
 					console.error(`Failed to attach library file ${fileId}:`, resourceError);
+					errorCount++;
 				}
 			}
 
@@ -294,18 +395,23 @@ export async function importChatGptArchive(context: ImportContext): Promise<void
 					body: `These files were in the export but are not linked to any conversation.\n\n${links.join('\n\n')}\n`,
 					parent_id: notebook.id,
 				});
+				for (const fileId of fileIds) metadata.libraryFiles.add(fileId);
+				await metadata.save();
 				console.info(`ChatGPT import: ${links.length} unlinked files added to the ChatGPT Library note`);
 			}
 		}
 
-		console.info(`ChatGPT import complete: ${importedCount} conversations imported, ${errorCount} errors`);
-
+		await joplin.views.dialogs.showMessageBox(summary());
+	} catch (error) {
+		errorCount++;
+		throw new Error(`${summary()}\n\n${error.message}`);
 	} finally {
 		// Clean up temp directory
 		try {
-			await fs.remove(tempDir);
+			if (tempDir) await fs.remove(tempDir);
 		} catch (cleanupError) {
 			console.error('Failed to clean up temp directory:', cleanupError);
 		}
+		importInProgress = false;
 	}
 }
